@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Doubly Robust Kink Test with Treatment Effect Heterogeneity
 
 This repository contains the R code for the paper:
@@ -21,3 +22,7 @@ speff2trial
 dplyr
 ggplot2
 tableone
+=======
+# DR-kink-test
+A doubly robust test in kink regression models with treatment effect
+>>>>>>> a68ee1eeb79da8842d0c398b12c485b667cf9f4d
