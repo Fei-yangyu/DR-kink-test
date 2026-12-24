@@ -1,186 +1,214 @@
-# ==============================================================================
-# Double Robust Score Test for Treatment Effect Kink / Threshold
-# 文件 1：函数文件 (00_score_test_functions.R)
-# ==============================================================================
-library(stats)
+dll <- paste0("kink_boot", .Platform$dynlib.ext)
 
-reg <- function(X, y) {
-  qr_X <- qr(X)
-  as.matrix(qr.coef(qr_X, y))
+native <- file.exists(dll) && Sys.getenv("KINK_PURE_R", "0") != "1"
+
+if (native) {
+    if (!is.loaded("hinge_boot", PACKAGE = "kink_boot")) 
+        dyn.load(normalizePath(dll))
+    stopifnot(is.loaded("hinge_boot", PACKAGE = "kink_boot"))
 }
 
-# 辅助函数：Logistic
-expit <- function(x) 1 / (1 + exp(-x))
-
-# ==============================================================================
-# 1. 数据生成函数 (DGP)
-# ==============================================================================
-generate_data <- function(n, tau, delta_true, scenario, randomized, noise_level = "low") {
-  
-  expit <- function(x) 1 / (1 + exp(-x))
-  if (x_dist == "uniform") {
-    X <- runif(n, -1, 1)
-  } else if (x_dist == "normal") {
-    X <- rnorm(n, mean = 0, sd = 1)
-  } else {
-    stop("Unknown x_dist. Must be 'uniform' or 'normal'.")
-  }
-  W1 <- rbinom(n, 1, 0.5)
-  W2 <- runif(n, -1, 1)
-  
-  if (randomized) {
-    A <- rbinom(n, 1, 0.5)
-  } else {
-    linp <- -0.2 + 0.5 * X + 0.5 * W1
-    pi_true <- expit(linp)
-    A <- rbinom(n, 1, pi_true)
-  }
-  
-  mu_lin <- 1 + 1 * X + 0.5 * W1 - 0.5 * W2
-  if (scenario == "linear") {
-    mu_true <- mu_lin
-  } else if (scenario == "quadratic") {
-    mu_true <- mu_lin + 1.5 * (W1^2) - 1.0 * (W2^2)
-  } else if (scenario == "nonlinear") {
-    mu_true <- 1 + 1 * X + 1.5 * sin(W1 - W2)
-  } else stop("Unknown scenario.")
-  
-  kink_term <- tau * A * (X - delta_true) * as.numeric(X >= delta_true)
-  
-  
-  if (noise_level == "low") {
-    eps <- rnorm(n, mean = 0, sd = 0.5)   # 方差 0.25 (基准)
-  } else if (noise_level == "medium") {
-    eps <- rnorm(n, mean = 0, sd = 1.0)   # 方差 1.0 (中等噪音)
-  } else if (noise_level == "high") {
-    eps <- rnorm(n, mean = 0, sd = 2.0)   # 方差 4.0 (高噪音地狱模式)
-  } else stop("Unknown noise_level.")
-  
-  Y <- mu_true + kink_term + eps
-  return(data.frame(Y = Y, X = X, W1 = W1, W2 = W2, A = A))
-}
-# ==============================================================================
-# 2. 你的核心方法：双稳健检验 (Double Robust Score Test)
-# ==============================================================================
-run_dr_test <- function(df, Bboot = 1000, trim_prob = 0.05) {
-  n <- nrow(df)
-  Y <- df$Y; X <- df$X; A <- df$A
-  
-  w_cols <- grep("^W", names(df), value = TRUE)
-  fmla_y <- as.formula(paste("Y ~ X +", paste(w_cols, collapse = " + ")))
-  
-  fit_y <- lm(fmla_y, data = df)
-  resid_y <- residuals(fit_y)
-  
-  if (var(A) > 0 && abs(mean(A) - 0.5) > 0.05) {
-    fmla_a <- as.formula(paste("A ~ X +", paste(w_cols, collapse = " + ")))
-    fit_p <- glm(fmla_a, family = binomial, data = df)
-    pi_hat <- fitted(fit_p)
-    psi3_mat <- model.matrix(fit_p) * (A - pi_hat)
-  } else {
-    pi_hat <- rep(0.5, n)
-    psi3_mat <- matrix(0, nrow = n, ncol = 0)
-  }
-  
-  X_y <- model.matrix(fit_y)
-  S <- cbind(X_y * resid_y, psi3_mat)
-  qr_S <- qr(S)
-  
-  # 提取网格点 (trim_prob=0.05 保证能搜到 0.8)
-  grid <- unique(quantile(X, probs = seq(trim_prob, 1 - trim_prob, length.out = 100)))
-  n_grid <- length(grid)
-  
-  eff_score_mat <- matrix(0, n, n_grid)
-  sigma_sq_vec <- numeric(n_grid)
-  T_stats <- numeric(n_grid)
-  
-  for(j in 1:n_grid) {
-    d <- grid[j]
-    K_raw <- A * (X - d) * as.numeric(X >= d)
-    psi_raw <- K_raw * (A - pi_hat) * resid_y
-    
-    if (ncol(S) < n) psi_eff <- qr.resid(qr_S, psi_raw) else psi_eff <- psi_raw
-    
-    eff_score_mat[, j] <- psi_eff
-    sigma_sq <- mean(psi_eff^2)
-    sigma_sq_vec[j] <- sigma_sq
-    if (sigma_sq > 1e-10) T_stats[j] <- (sum(psi_eff)^2) / (n * sigma_sq)
-  }
-  
-  max_stat <- max(T_stats, na.rm = TRUE)
-  delta_hat <- grid[which.max(T_stats)]
-  
-  u_mat <- matrix(rnorm(n * Bboot), n, Bboot)
-  scaled_scores <- sweep(eff_score_mat, 2, sqrt(n * sigma_sq_vec), "/")
-  scaled_scores[!is.finite(scaled_scores)] <- 0
-  
-  W_boot_scores <- (t(u_mat) %*% scaled_scores)^2
-  sup_T_boot <- apply(W_boot_scores, 1, max)
-  
-  crit_val <- quantile(sup_T_boot, probs = 0.95)
-  p_val <- mean(sup_T_boot > max_stat)
-  
-  return(list(stat = max_stat, p_val = p_val, delta_hat = delta_hat,crit_val = crit_val))
+scan_boot <- function(d, u, f, z, coeff, scale, fast) {
+    if (fast) {
+        b <- .Call("hinge_boot", d$x, d$ord, d$grid, u, f, z, coeff, scale, PACKAGE = "kink_boot")
+    }
+    else {
+        v <- sweep(d$H * f - z %*% coeff, 2L, scale, "*")
+        b <- apply(abs(u %*% v), 1L, max)
+    }
+    stopifnot(length(b) == nrow(u), all(is.finite(b)), all(b >= 0))
+    b
 }
 
-# ==============================================================================
-# 3. Hansen (2017) OLS Sup-Wald 检验 (完美还原 Hansen 的极速矩阵 Bootstrap)
-# ==============================================================================
-run_hansen_test <- function(df, Bboot = 1000, trim_prob = 0.05) {
-  n <- nrow(df)
-  Y <- df$Y; X <- df$X; A <- df$A
-  
-  # 原假设模型 x0
-  w_cols <- grep("^W", names(df), value = TRUE)
-  fmla_null <- as.formula(paste("Y ~ X + A +", paste(w_cols, collapse = " + ")))
-  x0 <- model.matrix(fmla_null, data = df)
-  
-  # 原假设残差
-  e0 <- Y - x0 %*% reg(x0, Y)
-  sse0 <- sum(e0^2)
-  
-  # 网格点
-  grid <- unique(quantile(X, probs = seq(trim_prob, 1 - trim_prob, length.out = 100)))
-  n_grid <- length(grid)
-  
-  sse <- numeric(n_grid)
-  K_mat <- matrix(0, n, n_grid)
-  
-  # 计算观测样本下的 sse
-  for (j in 1:n_grid) {
-    d <- grid[j]
-    K <- A * (X - d) * as.numeric(X >= d)
-    K_mat[, j] <- K
-    x1 <- cbind(x0, K)
-    e1 <- Y - x1 %*% reg(x1, Y)
-    sse[j] <- sum(e1^2)
-  }
-  
-  ssemin <- min(sse, na.rm = TRUE)
-  wt <- n * (sse0 - ssemin) / ssemin   # 观测到的统计量
-  delta_hat <- grid[which.min(sse)]
-  
-  # ==========================================================
-  # Hansen  Bootstrap 
-  # ==========================================================
-  waldb <- matrix(0, n_grid, Bboot)
-  u <- matrix(rnorm(n * Bboot), n, Bboot)
-  eb <- matrix(e0, n, Bboot) * u  # eb 是 n x Bboot 的矩阵
-  
-  # 原假设 Bootstrap 的残差平方和
-  eb0 <- eb - x0 %*% reg(x0, eb)
-  bsse0 <- colSums(eb0^2)
-  
-  # 备择假设 Bootstrap 的残差平方和
-  for (j in 1:n_grid) {
-    x1 <- cbind(x0, K_mat[, j])
-    eb_alt <- eb - x1 %*% reg(x1, eb)
-    bsse <- colSums(eb_alt^2)
-    waldb[j, ] <- n * (bsse0 - bsse) / bsse
-  }
-  
-  wb <- apply(waldb, 2, max)
-  p_val <- mean(wb > wt)
-  
-  return(list(stat = wt, p_val = p_val, delta_hat = delta_hat))
+make_design <- function(x, a, w1, w2) {
+    n <- length(x)
+    D <- cbind(1, X = x, A = a, W1 = w1, W2 = w2)
+    q <- qr(D)
+    stopifnot(q$rank == 5L)
+    Q <- qr.Q(q)
+    grid <- threshold_grid(x)
+    H <- pmax(outer(x, grid, "-"), 0)
+    G <- H * a
+    V <- D[, -3L]
+    prop <- glm.fit(V, a, family = binomial())
+    stopifnot(prop$converged, prop$rank == ncol(V), all(is.finite(prop$coefficients)))
+    pi <- prop$fitted.values
+    w <- pi * (1 - pi)
+    vx <- solve(crossprod(V, V * w))
+    vscore <- V * (a - pi)
+    raw <- H * (a * (a - pi))
+    ck <- solve(crossprod(D), crossprod(D, raw))
+    list(x = x, a = a, n = n, D = D, q = q, Q = Q, V = V, vx = vx, vscore = vscore, pi = pi, H = H, G = G, 
+        grid = grid, ord = order(x, decreasing = TRUE), ck = ck, raw = raw, adjusted = raw - D %*% ck)
 }
+
+drt <- function(d, e, u, fast = native) {
+    n <- d$n
+    a <- d$a
+    z <- d$D * e
+    cf <- d$ck
+    infl <- d$adjusted * e
+    if (!is.null(d$vx)) {
+        cp <- d$vx %*% crossprod(d$V, d$H * (a * e * d$pi * (1 - d$pi)))
+        infl <- infl - d$vscore %*% cp
+        z <- cbind(z, d$vscore)
+        cf <- rbind(cf, cp)
+    }
+    ss <- colSums(infl^2)
+    sc <- ifelse(ss/n > 1e-10, 1/sqrt(ss), 0)
+    dr <- max(abs(colSums(d$raw * e)) * sc)
+    bd <- scan_boot(d, u, a * (a - d$pi) * e, z, cf, sc, fast)
+    stopifnot(is.finite(dr), any(sc > 0))
+    list(stat = dr^2, boot = bd^2, p = mean(bd > dr))
+}
+
+lst_original <- function(d, e, w, fast = native) {
+    residual_G <- qr.resid(d$q, d$G)
+    coeff <- qr.coef(d$q, d$G)
+    vv <- colSums(residual_G^2)
+    scale <- ifelse(vv > 1e-10, 1/sqrt(vv), 0)
+    V <- sweep(residual_G, 2L, scale, "*")
+    rss0 <- sum(e^2)
+    gain <- drop(crossprod(V, e))^2
+    stopifnot(rss0 > max(gain), any(scale > 0))
+    j <- which.max(gain)
+    stat <- d$n * gain[j]/(rss0 - gain[j])
+    Ew <- t(w) * e
+    if (fast) {
+        maxgain <- .Call("hinge_boot", d$x, d$ord, d$grid, w, d$a * e, d$D * e, coeff, scale, PACKAGE = "kink_boot")^2
+        rss0b <- colSums(Ew^2) - colSums(crossprod(d$Q, Ew)^2)
+    }
+    else {
+        Eb <- qr.resid(d$q, Ew)
+        maxgain <- apply(crossprod(V, Eb)^2, 2L, max)
+        rss0b <- colSums(Eb^2)
+    }
+    stopifnot(all(rss0b > maxgain))
+    boot <- d$n * maxgain/(rss0b - maxgain)
+    list(stat = stat, boot = boot, p = mean(boot > stat), delta_hat = d$grid[j], inactive = sum(scale == 
+        0))
+}
+
+mkqr <- function(d, y, r, fast = native) {
+    n <- d$n
+    a <- d$a
+    X <- d$D
+    bandwidth <- n^(-1/3) * qnorm(0.975)^(2/3) * ((3/2 * dnorm(0)^2))^(1/3)
+    warned <- FALSE
+    get_fit <- function(level) {
+        withCallingHandlers(quantreg::rq.fit(X, y, level, method = "br"), warning = function(w) {
+            if (!grepl("Solution may be nonunique", conditionMessage(w), fixed = TRUE)) 
+                stop(conditionMessage(w))
+            warned <<- TRUE
+            invokeRestart("muffleWarning")
+        })
+    }
+    fit <- get_fit(0.5)
+    upper <- drop(get_fit(0.5 + bandwidth)$fitted.values)
+    lower <- drop(get_fit(0.5 - bandwidth)$fitted.values)
+    dens <- pmax(0, 2 * bandwidth/((upper - lower) - .Machine$double.eps^(2/3)))
+    stopifnot(all(is.finite(dens)), any(dens > 0))
+    cm <- solve(crossprod(X, X * dens), crossprod(X, d$G * dens))
+    signs <- 0.5 - (drop(fit$residuals) < 0)
+    mk <- max(abs(colSums(d$G * signs)))/sqrt(n)
+    bm <- scan_boot(d, r, a, X, cm, rep(1/sqrt(n), length(d$grid)), fast)
+    stopifnot(is.finite(mk))
+    list(stat = mk, boot = bm, p = mean(bm > mk), warn = warned)
+}
+
+evaluate <- function(z, B = 1000L, fast = native) {
+    d <- make_design(z$X, z$A, z$W1, z$W2)
+    n <- d$n
+    e <- drop(qr.resid(d$q, z$Y))
+    u <- t(matrix(rnorm(n * B), n))
+    w <- t(matrix(rnorm(n * B), n))
+    r <- t(matrix(rbinom(n * B, 1, 0.5) - 0.5, n))
+    dr <- drt(d, e, u, fast)
+    ls <- lst_original(d, e, w, fast)
+    mq <- mkqr(d, z$Y, r, fast)
+    c(DRT = dr$p, LST_original = ls$p, MKQR = mq$p, dr_stat = dr$stat, lst_original_stat = ls$stat, mk_stat = mq$stat, 
+        warn = as.numeric(mq$warn), inactive_original = ls$inactive, treated = mean(z$A), extreme = mean(z$prob < 
+            0.05 | z$prob > 0.95))
+}
+
+clinical_matrices <- function(data) {
+    clinical <- grep("^W[0-9]+$", names(data), value = TRUE)
+    stopifnot(length(clinical) > 0, all(complete.cases(data)), all(data$A %in% 0:1), all(is.finite(data$Y)), 
+        all(is.finite(data$X)))
+    D <- stats::model.matrix(reformulate(c("X", "A", clinical)), data)
+    V <- stats::model.matrix(reformulate(c("X", clinical)), data)
+    stopifnot(all(is.finite(D)), all(is.finite(V)), qr(D)$rank == ncol(D), qr(V)$rank == ncol(V), all(D[, 
+        "A"] == data$A))
+    list(D = D, V = V)
+}
+
+clinical_design <- function(data) {
+    n <- nrow(data)
+    x <- as.numeric(data$X)
+    a <- as.numeric(data$A)
+    mat <- clinical_matrices(data)
+    D <- mat$D
+    V <- mat$V
+    q <- qr(D)
+    Q <- qr.Q(q)
+    grid <- unique(quantile(x, seq(0.05, 0.95, length.out = 100L), names = FALSE, type = 7L))
+    H <- pmax(outer(x, grid, "-"), 0)
+    G <- H * a
+    prop <- glm.fit(V, a, family = binomial())
+    stopifnot(prop$converged, prop$rank == ncol(V), all(is.finite(prop$coefficients)))
+    pi <- prop$fitted.values
+    vx <- solve(crossprod(V, V * (pi * (1 - pi))))
+    vscore <- V * (a - pi)
+    raw <- H * (a * (a - pi))
+    ck <- solve(crossprod(D), crossprod(D, raw))
+    list(x = x, a = a, n = n, D = D, q = q, Q = Q, V = V, vx = vx, vscore = vscore, pi = pi, H = H, G = G, 
+        grid = grid, ord = order(x, decreasing = TRUE), ck = ck, raw = raw, adjusted = raw - D %*% ck, 
+        prop = prop)
+}
+
+profile_fit <- function(data, d) {
+    fits <- lapply(seq_along(d$grid), function(j) {
+        Z <- cbind(d$D, kink = d$G[, j])
+        fit <- lm.fit(Z, data$Y)
+        list(coefficients = fit$coefficients, rss = if (fit$rank == ncol(Z)) sum(fit$residuals^2) else Inf)
+    })
+    rss <- vapply(fits, function(x) x$rss, numeric(1))
+    j <- which.min(rss)
+    stopifnot(length(j) == 1L, is.finite(rss[j]))
+    list(delta = d$grid[j], coefficients = fits[[j]]$coefficients, rss = rss[j], index = j)
+}
+
+tail_sums <- function(x) c(rev(cumsum(rev(x))), 0)
+
+profile_least_squares <- function(data, grid) {
+    adjustment <- with(data, cbind(1, X, W1, W2, A))
+    decomposition <- qr(adjustment)
+    if (decomposition$rank != ncol(adjustment)) 
+        stop("Rank-deficient adjustment model.")
+    residuals <- qr.resid(decomposition, data$Y)
+    basis <- qr.Q(decomposition)
+    treated <- which(data$A == 1)
+    treated <- treated[order(data$X[treated])]
+    x <- data$X[treated]
+    start <- findInterval(grid, x) + 1L
+    count <- length(x) + 1L - start
+    x_sum <- tail_sums(x)[start]
+    z_squared <- tail_sums(x^2)[start] - 2 * grid * x_sum + grid^2 * count
+    r <- residuals[treated]
+    z_residual <- tail_sums(x * r)[start] - grid * tail_sums(r)[start]
+    z_basis <- vapply(seq_len(ncol(basis)), function(j) {
+        column <- basis[treated, j]
+        tail_sums(x * column)[start] - grid * tail_sums(column)[start]
+    }, numeric(length(grid)))
+    residualized_norm <- z_squared - rowSums(z_basis^2)
+    informative <- residualized_norm > 1e-10 * pmax(1, z_squared)
+    if (!any(informative)) 
+        stop("No informative threshold in the profile.")
+    base_rss <- sum(residuals^2)
+    gain <- numeric(length(grid))
+    gain[informative] <- z_residual[informative]^2/residualized_norm[informative]
+    rss <- base_rss - gain
+    best <- which.max(ifelse(informative, gain, -Inf))
+    list(delta = grid[best], rss = rss, informative = informative)
+}
+
